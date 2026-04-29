@@ -1,9 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
     env,
+    fs::File,
+    io::Read,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -442,10 +445,12 @@ fn next_pair(
     for row in rows {
         completed.insert(row?);
     }
-    Ok(pairs
+    let remaining = pairs
         .iter()
-        .find(|pair| !completed.contains(&(pair.left.clone(), pair.right.clone())))
-        .cloned())
+        .filter(|pair| !completed.contains(&(pair.left.clone(), pair.right.clone())))
+        .collect::<Vec<_>>();
+
+    Ok(random_index(remaining.len()).map(|idx| remaining[idx].clone()))
 }
 
 fn save_vote(
@@ -667,6 +672,7 @@ fn vote_view(
     total: usize,
 ) -> Markup {
     let next_number = completed + 1;
+    let images = display_order(pair);
     html! {
         div id="main" class="space-y-6" {
             div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between" {
@@ -679,11 +685,47 @@ fn vote_view(
             }
             progress class="progress progress-primary w-full" value=(completed) max=(total) {}
             div class="grid gap-4 md:grid-cols-2" {
-                (vote_card(contest, voter, pair, &pair.left))
-                (vote_card(contest, voter, pair, &pair.right))
+                @for image in images {
+                    (vote_card(contest, voter, pair, image))
+                }
             }
         }
     }
+}
+
+fn display_order(pair: &Pair) -> [&str; 2] {
+    if random_bool() {
+        [&pair.left, &pair.right]
+    } else {
+        [&pair.right, &pair.left]
+    }
+}
+
+fn random_bool() -> bool {
+    random_u64() % 2 == 0
+}
+
+fn random_index(len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some((random_u64() as usize) % len)
+    }
+}
+
+fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    if File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return u64::from_ne_bytes(bytes);
+    }
+
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 fn vote_card(contest: &Contest, voter: &Voter, pair: &Pair, image: &str) -> Markup {
