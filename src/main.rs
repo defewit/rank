@@ -64,6 +64,7 @@ struct VoterSummary {
 #[derive(Deserialize)]
 struct StartForm {
     name: String,
+    reset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -196,8 +197,20 @@ async fn start_contest(
         .into_response();
     }
 
-    match reset_voter(&state, &contest, name) {
-        Ok(voter_id) => Redirect::to(&format!("/{contest}/vote?voter={voter_id}")).into_response(),
+    let reset_requested = form.reset.is_some();
+    match start_or_resume_voter(&state, &contest, name, reset_requested) {
+        Ok(StartOutcome::Resume(voter_id)) => {
+            Redirect::to(&format!("/{contest}/vote?voter={voter_id}")).into_response()
+        }
+        Ok(StartOutcome::ConfirmReset {
+            contest,
+            voter,
+            total,
+        }) => page(
+            &format!("Reset {} ratings", contest.slug),
+            reset_confirmation_view(&contest, &voter, total),
+        )
+        .into_response(),
         Err(err) => error_page(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
@@ -260,7 +273,7 @@ fn render_vote_or_results(
     let contest_data = load_contest(&state.contests_dir, contest).map_err(AppError::NotFound)?;
     let voter = get_voter(state, contest, voter_id)?;
     let pairs = all_pairs(&contest_data.images);
-    let progress = completed_count(state, contest, voter_id)?;
+    let progress = completed_count(state, contest, voter_id, &pairs)?;
 
     if let Some(pair) = next_pair(state, contest, voter_id, &pairs)? {
         let body = vote_view(&contest_data, &voter, &pair, progress, pairs.len());
@@ -363,7 +376,45 @@ fn is_image(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn reset_voter(state: &AppState, contest: &str, name: &str) -> Result<i64> {
+enum StartOutcome {
+    Resume(i64),
+    ConfirmReset {
+        contest: Contest,
+        voter: Voter,
+        total: usize,
+    },
+}
+
+fn start_or_resume_voter(
+    state: &AppState,
+    contest: &str,
+    name: &str,
+    reset_requested: bool,
+) -> Result<StartOutcome> {
+    let contest_data = load_contest(&state.contests_dir, contest)?;
+    let voter_id = find_or_create_voter(state, contest, name)?;
+    let pairs = all_pairs(&contest_data.images);
+    let completed = completed_count(state, contest, voter_id, &pairs)?;
+
+    if completed == pairs.len() && !reset_requested {
+        return Ok(StartOutcome::ConfirmReset {
+            contest: contest_data,
+            voter: Voter {
+                id: voter_id,
+                name: name.to_string(),
+            },
+            total: pairs.len(),
+        });
+    }
+
+    if reset_requested {
+        reset_voter_votes(state, contest, voter_id)?;
+    }
+
+    Ok(StartOutcome::Resume(voter_id))
+}
+
+fn find_or_create_voter(state: &AppState, contest: &str, name: &str) -> Result<i64> {
     let conn = state.db.lock().expect("database mutex poisoned");
     conn.execute(
         "INSERT INTO voters (contest, name) VALUES (?1, ?2) ON CONFLICT(contest, name) DO NOTHING",
@@ -374,11 +425,16 @@ fn reset_voter(state: &AppState, contest: &str, name: &str) -> Result<i64> {
         params![contest, name],
         |row| row.get(0),
     )?;
+    Ok(voter_id)
+}
+
+fn reset_voter_votes(state: &AppState, contest: &str, voter_id: i64) -> Result<()> {
+    let conn = state.db.lock().expect("database mutex poisoned");
     conn.execute(
         "DELETE FROM votes WHERE contest = ?1 AND voter_id = ?2",
         params![contest, voter_id],
     )?;
-    Ok(voter_id)
+    Ok(())
 }
 
 fn get_voter(
@@ -418,14 +474,13 @@ fn completed_count(
     state: &AppState,
     contest: &str,
     voter_id: i64,
-) -> std::result::Result<usize, AppError> {
-    let conn = state.db.lock().expect("database mutex poisoned");
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM votes WHERE contest = ?1 AND voter_id = ?2",
-        params![contest, voter_id],
-        |row| row.get(0),
-    )?;
-    Ok(count as usize)
+    pairs: &[Pair],
+) -> Result<usize> {
+    let completed = completed_pairs(state, contest, voter_id)?;
+    Ok(pairs
+        .iter()
+        .filter(|pair| completed.contains(&(pair.left.clone(), pair.right.clone())))
+        .count())
 }
 
 fn next_pair(
@@ -434,6 +489,20 @@ fn next_pair(
     voter_id: i64,
     pairs: &[Pair],
 ) -> std::result::Result<Option<Pair>, AppError> {
+    let completed = completed_pairs(state, contest, voter_id)?;
+    let remaining = pairs
+        .iter()
+        .filter(|pair| !completed.contains(&(pair.left.clone(), pair.right.clone())))
+        .collect::<Vec<_>>();
+
+    Ok(random_index(remaining.len()).map(|idx| remaining[idx].clone()))
+}
+
+fn completed_pairs(
+    state: &AppState,
+    contest: &str,
+    voter_id: i64,
+) -> Result<HashSet<(String, String)>> {
     let conn = state.db.lock().expect("database mutex poisoned");
     let mut stmt = conn.prepare(
         "SELECT left_image, right_image FROM votes WHERE contest = ?1 AND voter_id = ?2",
@@ -445,12 +514,7 @@ fn next_pair(
     for row in rows {
         completed.insert(row?);
     }
-    let remaining = pairs
-        .iter()
-        .filter(|pair| !completed.contains(&(pair.left.clone(), pair.right.clone())))
-        .collect::<Vec<_>>();
-
-    Ok(random_index(remaining.len()).map(|idx| remaining[idx].clone()))
+    Ok(completed)
 }
 
 fn save_vote(
@@ -633,7 +697,7 @@ fn contest_home_view_inner(contest: &Contest, error: Option<&str>) -> Markup {
                     a class="link link-hover text-sm" href="/" { "All contests" }
                     h1 class="mt-2 text-3xl font-bold" { (contest.slug) }
                     p class="mt-2 text-base-content/70" {
-                        (contest.images.len()) " images, " (total_pairs) " pairwise votes per person."
+                        (contest.images.len()) " images, " (total_pairs) " pairwise votes per person. Use the same name to resume unfinished ratings."
                     }
                 }
                 a class="btn btn-outline" href=(format!("/{}/results", contest.slug)) { "View results" }
@@ -650,7 +714,7 @@ fn contest_home_view_inner(contest: &Contest, error: Option<&str>) -> Markup {
                         input class="input input-bordered" type="text" name="name" autocomplete="name" required;
                     }
                     div class="card-actions" {
-                        button class="btn btn-primary" type="submit" { "Start or redo ratings" }
+                        button class="btn btn-primary" type="submit" { "Start, resume, or redo ratings" }
                     }
                 }
             }
@@ -658,6 +722,29 @@ fn contest_home_view_inner(contest: &Contest, error: Option<&str>) -> Markup {
             div class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6" {
                 @for image in contest.images.iter().take(12) {
                     img class="aspect-square rounded bg-base-300 object-cover" src=(asset_path(contest, image)) alt=(image);
+                }
+            }
+        }
+    }
+}
+
+fn reset_confirmation_view(contest: &Contest, voter: &Voter, total: usize) -> Markup {
+    html! {
+        div class="min-h-[60vh]" {
+            dialog class="modal modal-open" open {
+                div class="modal-box" {
+                    h1 class="text-xl font-bold" { "Reset ratings?" }
+                    p class="mt-3 text-base-content/70" {
+                        (voter.name) " has already cast all " (total) " votes for " (contest.slug) ". Resetting will delete those votes and start over."
+                    }
+                    div class="modal-action" {
+                        a class="btn" href=(format!("/{}/results", contest.slug)) { "Cancel" }
+                        form method="post" action=(format!("/{}/start", contest.slug)) onsubmit="return confirm('Reset all votes for this name?')" {
+                            input type="hidden" name="name" value=(voter.name);
+                            input type="hidden" name="reset" value="1";
+                            button class="btn btn-error" type="submit" { "Reset votes" }
+                        }
+                    }
                 }
             }
         }
@@ -750,9 +837,12 @@ fn finished_view(contest: &Contest, voter: &Voter) -> Markup {
         div class="alert alert-success" {
             div {
                 div class="font-semibold" { "Ratings complete for " (voter.name) "." }
-                div class="text-sm" { "You can restart from the contest page if you want to redo them." }
+                div class="text-sm" { "Results stay available; restarting requires confirmation." }
             }
-            a class="btn btn-sm" href=(format!("/{}", contest.slug)) { "Redo" }
+            form method="post" action=(format!("/{}/start", contest.slug)) {
+                input type="hidden" name="name" value=(voter.name);
+                button class="btn btn-sm" type="submit" { "Redo" }
+            }
         }
     }
 }
@@ -861,6 +951,7 @@ fn error_page(status: StatusCode, err: anyhow::Error) -> Response {
         .into_response()
 }
 
+#[derive(Debug)]
 enum AppError {
     NotFound(anyhow::Error),
     Other(anyhow::Error),
@@ -875,5 +966,106 @@ impl From<anyhow::Error> for AppError {
 impl From<rusqlite::Error> for AppError {
     fn from(value: rusqlite::Error) -> Self {
         Self::Other(value.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(images: &[&str]) -> (AppState, PathBuf) {
+        let root =
+            env::temp_dir().join(format!("rank-test-{}-{}", std::process::id(), random_u64()));
+        let contest_dir = root.join("contest");
+        std::fs::create_dir_all(&contest_dir).expect("create contest directory");
+        for image in images {
+            File::create(contest_dir.join(image)).expect("create image placeholder");
+        }
+
+        let conn = Connection::open_in_memory().expect("open test database");
+        init_db(&conn).expect("initialize test database");
+        (
+            AppState {
+                db: Arc::new(Mutex::new(conn)),
+                contests_dir: Arc::new(root.clone()),
+            },
+            root,
+        )
+    }
+
+    fn vote_count(state: &AppState, contest: &str, voter_id: i64) -> i64 {
+        let conn = state.db.lock().expect("database mutex poisoned");
+        conn.query_row(
+            "SELECT COUNT(*) FROM votes WHERE contest = ?1 AND voter_id = ?2",
+            params![contest, voter_id],
+            |row| row.get(0),
+        )
+        .expect("count votes")
+    }
+
+    #[test]
+    fn start_resumes_existing_incomplete_voter_without_deleting_votes() {
+        let (state, root) = test_state(&["a.svg", "b.svg", "c.svg"]);
+        let voter_id =
+            match start_or_resume_voter(&state, "contest", "Ada", false).expect("start voter") {
+                StartOutcome::Resume(voter_id) => voter_id,
+                StartOutcome::ConfirmReset { .. } => panic!("new voter should not need reset"),
+            };
+
+        save_vote(
+            &state,
+            "contest",
+            &VoteForm {
+                voter_id,
+                left: "a.svg".to_string(),
+                right: "b.svg".to_string(),
+                winner: "a.svg".to_string(),
+            },
+        )
+        .expect("save vote");
+
+        let resumed_id =
+            match start_or_resume_voter(&state, "contest", "Ada", false).expect("resume voter") {
+                StartOutcome::Resume(voter_id) => voter_id,
+                StartOutcome::ConfirmReset { .. } => panic!("incomplete voter should resume"),
+            };
+
+        assert_eq!(resumed_id, voter_id);
+        assert_eq!(vote_count(&state, "contest", voter_id), 1);
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn complete_voter_must_confirm_before_resetting_votes() {
+        let (state, root) = test_state(&["a.svg", "b.svg"]);
+        let voter_id =
+            match start_or_resume_voter(&state, "contest", "Ada", false).expect("start voter") {
+                StartOutcome::Resume(voter_id) => voter_id,
+                StartOutcome::ConfirmReset { .. } => panic!("new voter should not need reset"),
+            };
+        save_vote(
+            &state,
+            "contest",
+            &VoteForm {
+                voter_id,
+                left: "a.svg".to_string(),
+                right: "b.svg".to_string(),
+                winner: "b.svg".to_string(),
+            },
+        )
+        .expect("save vote");
+
+        assert!(matches!(
+            start_or_resume_voter(&state, "contest", "Ada", false).expect("request reset"),
+            StartOutcome::ConfirmReset { .. }
+        ));
+        assert_eq!(vote_count(&state, "contest", voter_id), 1);
+
+        assert!(matches!(
+            start_or_resume_voter(&state, "contest", "Ada", true).expect("confirm reset"),
+            StartOutcome::Resume(id) if id == voter_id
+        ));
+        assert_eq!(vote_count(&state, "contest", voter_id), 0);
+        std::fs::remove_dir_all(root).expect("remove test directory");
     }
 }
